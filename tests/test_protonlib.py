@@ -667,6 +667,26 @@ class ScanDriveTest(ScriptTestCase):
         t = time.time() - minutes * 60
         os.utime(self.tsv, (t, t))
 
+    def test_a_hanging_listing_is_retried_with_twice_the_time(self):
+        sc = self.plib._Scanner(self.cli, self.tsv + ".partial", self.tsv,
+                                workers=1, delay=0, timeout=60, retries=3)
+        given = []
+
+        def hang(cmd, **kw):
+            given.append(kw["timeout"])
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+        with mock.patch.object(self.plib.subprocess, "run", hang):
+            with self.assertRaisesRegex(RuntimeError, "no response within 240s"):
+                sc.list_folder("/my-files")
+        self.assertEqual(given, [60, 120, 240])
+
+    def test_scan_drive_starts_each_listing_at_60_seconds(self):
+        self.drive({"/my-files/a.txt": "a"})
+        with mock.patch.object(self.plib, "_Scanner", wraps=self.plib._Scanner) as sc:
+            self.scan()
+        self.assertEqual(sc.call_args.args[5], 60)       # cli, out, base, workers, delay, timeout
+
     def test_complete_scan_replaces_the_tsv_and_cleans_up(self):
         self.drive({"/my-files/a.txt": "a", "/my-files/Sub/b.txt": "b"})
         tsv, errors, _ = self.scan()
