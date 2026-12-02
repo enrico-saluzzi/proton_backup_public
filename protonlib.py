@@ -475,11 +475,14 @@ class _Scanner:
         for attempt in range(self.retries):
             if self.delay:
                 time.sleep(self.delay)
+            # a folder lists in seconds: a call that hangs is retried soon, with
+            # twice the time each attempt for a folder that is just very big
+            timeout = self.timeout * 2 ** attempt
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=self.timeout)
+                                   stdin=subprocess.DEVNULL, timeout=timeout)
             except subprocess.TimeoutExpired:
-                last_err = f"no response within {self.timeout}s"
+                last_err = f"no response within {timeout}s"
                 time.sleep(2 ** attempt)
                 continue
             if r.returncode != 0:
@@ -624,11 +627,12 @@ class _Scanner:
         status_end()
 
 
-def scan_drive(cli, root, workers=3, delay=0.2, timeout=300, retries=3, log_dir=LOG_DIR):
+def scan_drive(cli, root, workers=3, delay=0.2, timeout=60, retries=3, log_dir=LOG_DIR):
     """Scan a Drive tree into a TSV; returns (tsv_path, errors).
 
     errors lists the folders that couldn't be read after all retries: the scan
-    is then incomplete, and calling scan_drive again resumes it.
+    is then incomplete, and calling scan_drive again resumes it. `timeout` is
+    for the first call listing a folder, doubled at each retry (60, 120, 240 s).
     """
     os.makedirs(log_dir, exist_ok=True)
     out = scan_path(root, log_dir)

@@ -64,7 +64,7 @@ single command and does everything it needs by itself.
 | [`file-backup.py`](#monthly-backup) | backs up the Drive files to a local disk |
 | [`drive-compare.py`](#migrating-from-another-cloud-eg-dropbox) | checks that a folder (e.g. Dropbox, or a copy on a disk) is all on Drive, and copies over what's missing |
 
-Both start by scanning Proton Drive through the CLI: path, size, date and **sha1** of every file. The CLI lists one folder per call, three calls in parallel: count about a second per folder, so **half an hour or more** for a Drive with a few thousand folders. 
+Both start by scanning Proton Drive through the CLI: path, size, date and **sha1** of every file. The CLI lists one folder per call, three calls in parallel: count about a second per folder, so **half an hour or more** for a Drive with a few thousand folders. A call that hangs is given up after a minute and tried again, with 2 and then 4 minutes for a folder that is just very big. 
 
 `--root` picks the remote folder (default `/my-files`, the whole Drive). The scan is saved in `~/drive-sync-logs`: if it's interrupted or some folder can't be read, the command stops, and running it again resumes the scan; `--reuse-scan` skips it and uses the last complete one. 
 
