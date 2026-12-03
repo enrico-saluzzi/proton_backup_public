@@ -13,6 +13,7 @@ Run from the repository root:
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -667,6 +668,37 @@ class ScanDriveTest(ScriptTestCase):
         t = time.time() - minutes * 60
         os.utime(self.tsv, (t, t))
 
+    def test_the_scan_starts_with_one_listing_of_the_root(self):
+        self.drive({"/my-files/a.txt": "a", "/my-files/Sub/b.txt": "b"})
+        _, errors, out = self.scan()
+        self.assertEqual(errors, [])
+        lists = [c[2] for c in self.cli_calls("filesystem", "list")]
+        self.assertEqual(lists[0], "/my-files")
+        self.assertEqual(sorted(lists[1:]), ["/my-files", "/my-files/Sub"])
+        self.assertNotIn("updated its local cache", out)         # quick: nothing to say
+
+    def test_a_slow_warm_up_is_shown_and_waited_for(self):
+        self.plib.WARM_UP_TICK = 0.05
+        slow = self.write(os.path.join(self.tmp, "bin", "slow-list"),
+                          "#!/bin/sh\nsleep 0.3\n")
+        os.chmod(slow, 0o755)
+        err = io.StringIO()
+        with mock.patch.object(self.plib.time, "time", side_effect=itertools.count(0, 10)), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.plib._warm_up(slow, "/my-files")
+        self.assertIn("Proton CLI is updating its local cache", err.getvalue())
+        self.assertIn("Proton CLI updated its local cache in", out.getvalue())
+
+    def test_a_warm_up_that_never_ends_is_stopped(self):
+        self.plib.WARM_UP_TICK = 0.05
+        self.plib.WARM_UP_TIMEOUT = 0.2
+        hang = self.write(os.path.join(self.tmp, "bin", "hang"), "#!/bin/sh\nsleep 30\n")
+        os.chmod(hang, 0o755)
+        t = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.plib._warm_up(hang, "/my-files")
+        self.assertLess(time.monotonic() - t, 10)
+
     def test_a_hanging_listing_is_retried_with_twice_the_time(self):
         sc = self.plib._Scanner(self.cli, self.tsv + ".partial", self.tsv,
                                 workers=1, delay=0, timeout=60, retries=3)
@@ -735,7 +767,7 @@ class ScanDriveTest(ScriptTestCase):
         self.assertEqual(self.paths(self.tsv), ["New/n.txt", "a.txt"])
         # only the folder that failed was listed again
         lists = [c[2] for c in self.cli_calls("filesystem", "list")]
-        self.assertEqual(lists.count("/my-files"), 2)
+        self.assertEqual(lists.count("/my-files"), 2 + 3)        # + one warm-up per scan
         self.assertFalse(os.path.exists(self.tsv + ".partial"))
 
     def test_scan_interrupted_before_partial_files_existed_resumes(self):
@@ -752,7 +784,8 @@ class ScanDriveTest(ScriptTestCase):
         self.assertEqual(errors, [])
         self.assertIn("Resuming", out)
         self.assertEqual(self.paths(self.tsv), ["Sub/b.txt", "a.txt"])
-        self.assertEqual([c[2] for c in self.cli_calls("filesystem", "list")], ["/my-files/Sub"])
+        self.assertEqual([c[2] for c in self.cli_calls("filesystem", "list")],
+                         ["/my-files", "/my-files/Sub"])         # the warm-up, then the rest
 
     def test_scan_complete_without_a_tsv_is_false(self):
         self.assertFalse(self.plib.scan_complete(self.tsv))
@@ -851,11 +884,13 @@ class ScanDriveTest(ScriptTestCase):
         self.scan()
         self.age(5)
         self.plib.REUSE_HINT_WAIT = 3
+        # the countdown sleeps a second at a time (waiting on the CLI sleeps less)
         with mock.patch.object(self.plib.time, "sleep") as sleep:
+            countdown = lambda: sum(1 for c in sleep.call_args_list if c.args == (1,))
             self.scan(tty=False)
-            self.assertEqual(sleep.call_count, 0)
+            self.assertEqual(countdown(), 0)
             self.scan(tty=True)
-            self.assertGreaterEqual(sleep.call_count, 3)
+            self.assertGreaterEqual(countdown(), 3)
 
 
 class WriteJsonTest(ScriptTestCase):

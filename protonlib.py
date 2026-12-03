@@ -351,6 +351,8 @@ def generated_on():
 RESUME_HOURS = 24
 REUSE_HINT_MINUTES = 60      # a complete scan younger than this is worth reusing
 REUSE_HINT_WAIT = 10         # seconds to read the hint (and Ctrl-C) in a terminal
+WARM_UP_TIMEOUT = 1800       # seconds the CLI gets to bring its local cache up to date
+WARM_UP_TICK = 2             # seconds between progress lines while it does
 
 
 def scan_path(root, log_dir=LOG_DIR):
@@ -666,6 +668,7 @@ def _scan_locked(cli, root, out, workers, delay, timeout, retries):
         sys.exit(f"ERROR: '{cli}' not found. Use --cli to point at it.")
     except Exception:
         pass
+    _warm_up(cli, root)
     t0 = time.time()
     # the last complete scan says about how many files to expect
     expected = len(read_scan(out)) if scan_complete(out) else 0
@@ -682,6 +685,43 @@ def _scan_locked(cli, root, out, workers, delay, timeout, retries):
             os.remove(p)
     print(f"  Scan complete in {int(time.time() - t0)}s: {out}")
     return out, []
+
+
+def _warm_up(cli, root):
+    """One listing of root before the parallel scan, with all the time it needs.
+
+    Before answering, the CLI brings its local cache up to date with what
+    changed on Proton. One process at a time does it, and with a large cache
+    it can take many minutes: cut short by the scan's per-folder timeout, it
+    starts over in the next call, and folders fail at random. Done once here,
+    the scan's calls find the cache already up to date. If it fails, the scan
+    goes on anyway: its own retries take over."""
+    t0 = time.time()
+    try:
+        with subprocess.Popen([cli, "filesystem", "list", root, "--json"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as p:
+            try:
+                while True:
+                    try:
+                        p.wait(WARM_UP_TICK)
+                        break
+                    except subprocess.TimeoutExpired:
+                        secs = int(time.time() - t0)
+                        if secs >= WARM_UP_TIMEOUT:
+                            p.kill()
+                            p.wait()
+                            break
+                        status(f"Proton CLI is updating its local cache | {secs}s")
+            except BaseException:       # Ctrl-C
+                p.kill()
+                p.wait()
+                raise
+    finally:
+        status_end(keep=False)
+    secs = int(time.time() - t0)
+    if secs >= 30:
+        print(f"  Proton CLI updated its local cache in {secs}s.")
 
 
 def scan_errors_exit(errors):
