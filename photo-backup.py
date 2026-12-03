@@ -216,6 +216,7 @@ def resolve_settings(a):
         sys.exit(f"ERROR: {a.dest} doesn't exist ({where}). Is the disk plugged in?")
     a.deleted_dir = protonlib.deleted_dir(a.dest, s["deleted_dir"], DELETED_DIR,
                                           a.cleanup, where)
+    a.hold = protonlib.hold_dir(a.deleted_dir)
     return a
 
 
@@ -801,7 +802,7 @@ def cleanup(a, inventory, local_hashes, photo_map, albums, expected_sha):
     """Step 7. Returns False if it stopped or something couldn't be cleaned."""
     gone, extra, kept, links, second, total = plan_cleanup(
         a, inventory, local_hashes, photo_map, albums, expected_sha)
-    hold = os.path.join(a.deleted_dir, time.strftime("%Y-%m-%d"))
+    hold = a.hold
     if not (gone or extra or kept or links or second):
         return True
     print("")
@@ -1042,7 +1043,7 @@ def main():
         print("  Deleted on purpose?  ./photo-prune.py "
               + (a.profile if a.profile is not None else a.dest) + " --from-missing")
         print("  Lost by accident?    run again with --redownload-missing")
-    protonlib.report_deleted_dir(a.deleted_dir)
+    protonlib.report_deleted_dir(a.hold)
     if failed:
         print("")
         print("  Some downloads failed: run again, it retries only those.")

@@ -168,6 +168,7 @@ def resolve_settings(a):
         sys.exit(f"ERROR: {a.dest} doesn't exist ({where}). Is the disk plugged in?")
     a.deleted_dir = protonlib.deleted_dir(a.dest, s["deleted_dir"], DELETED_DIR,
                                           a.cleanup, where)
+    a.hold = protonlib.hold_dir(a.deleted_dir)
     return a
 
 
@@ -269,7 +270,7 @@ def cleanup(a, remote, on_disk, local_only, pending):
     files deleted on Proton to deleted_dir/<date>/. Returns the number of
     files it couldn't handle."""
     moved, deleted = plan_cleanup(a, remote, on_disk, local_only, pending)
-    hold = os.path.join(a.deleted_dir, time.strftime("%Y-%m-%d"))
+    hold = a.hold
     print("")
     if moved:
         print(f"  Moved on Proton, old copy deleted: {len(moved)}")
@@ -406,7 +407,7 @@ def main():
         pending = {r for r, _ in to_download} if a.dry_run else set()
         if cleanup(a, remote, on_disk, local_only, pending):
             return 1
-    protonlib.report_deleted_dir(a.deleted_dir)
+    protonlib.report_deleted_dir(a.hold)
     return 0
 
 

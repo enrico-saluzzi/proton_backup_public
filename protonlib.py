@@ -1141,15 +1141,22 @@ def remove_empty_dirs(base, folder):
         folder = os.path.dirname(folder)
 
 
-def report_deleted_dir(root):
-    """Reminds what cleanup has moved aside so far."""
+def hold_dir(deleted_dir):
+    """The folder of deleted_dir where today's cleanup moves things aside,
+    named after the date the run started."""
+    return os.path.join(deleted_dir, time.strftime("%Y-%m-%d"))
+
+
+def report_deleted_dir(hold):
+    """Reminds what today's cleanup moved aside, in hold (see hold_dir).
+    Earlier days are left out: they're in their own folders, for Finder."""
     count = size = 0
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in os.walk(hold):
         for fn in filenames:
             if not fn.startswith("."):
                 count += 1
                 size += os.path.getsize(os.path.join(dirpath, fn))
     if count:
         print("")
-        print(f"  Deleted on Proton, kept aside: {count} files ({human(size)}) in {root}")
+        print(f"  Kept aside today: {count} files ({human(size)}) in {hold}")
         print("  Delete what you no longer need: the script never empties it.")

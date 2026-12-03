@@ -239,8 +239,8 @@ Then, every month:
     `/Volumes/Disk/deleted/files` for `/Volumes/Disk/proton-files`; the photo
     backup uses `deleted/photos`), in case the deletion was a mistake.
     Another folder: `deleted_dir` in the profile, needed when the backup
-    folder is the root of a disk. The script never empties it and reminds
-    you of its size at every run: delete what you no longer need.
+    folder is the root of a disk. The script never empties it; at the end of
+    a run it says what it moved there today: delete what you no longer need.
 
   Folders left empty are removed. The cleanup runs only after every download
   succeeded, and stops if more than 10% of the backup would go (usually a
