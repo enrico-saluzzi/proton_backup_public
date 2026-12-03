@@ -640,7 +640,7 @@ class CleanupTest(EndToEndCase):
         self.assertEqual(read(self.held("Old", "Sub", "gone.txt")), "deleted on Proton")
         self.assertFalse(os.path.exists(self.path("Old")))
         self.assertIn(f"Deleted on Proton, moved to {self.held()}: 1", out)
-        self.assertIn("kept aside: 1 files", out)
+        self.assertIn(f"Kept aside today: 1 files (17.0 B) in {self.held()}", out)
 
     def test_files_set_aside_are_not_reported_again(self):
         self.first_backup({"gone.txt": "deleted on Proton"})
@@ -649,7 +649,15 @@ class CleanupTest(EndToEndCase):
         rv, out = self.run_main()
         self.assertEqual(rv, 0)
         self.assertIn("Only in backup (not on Proton) 0", out)
-        self.assertIn("kept aside: 1 files", out)
+        self.assertIn("Kept aside today: 1 files", out)       # the same day
+
+    def test_files_set_aside_on_earlier_days_are_not_reported(self):
+        self.first_backup({})
+        earlier = self.held().replace(time.strftime("%Y-%m-%d"), "2020-01-01")
+        self.write(os.path.join(earlier, "old.txt"), "set aside long ago")
+        rv, out = self.run_main()
+        self.assertEqual(rv, 0)
+        self.assertNotIn("Kept aside", out)
 
     def test_deleted_dir_from_the_profile(self):
         elsewhere = os.path.join(self.tmp, "Elsewhere")
