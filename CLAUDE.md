@@ -42,6 +42,8 @@ synthetic data in a scratch folder, passing `--cli` a small fake
 (`filesystem list/download/trash/rename`, `photo timeline/download/upload`,
 `album list/photos/add-photo`) from a JSON state file.
 `photo-redate.py --apply` also takes `--exiftool`, which can point to a stub.
+`tests/helpers.py` has both for the tests: `photos_cli()` (timeline, upload,
+album add-photo, trash, rename) and `fake_exiftool()`.
 Run those tests with `HOME` set to a scratch folder: the Drive scan always
 writes to `~/drive-sync-logs`, where the user's real scans live.
 Exercise the whole chain when a change touches a shared file format.
@@ -93,6 +95,8 @@ photo-backup.py -> .proton-photo-inventory.json (timeline), .proton-photo-state.
                    -> photo-prune.py, photo-redate.py
 
 photo-redate.py -> redate-plan.json -> photo-redate.py --apply (reupload-state.json)
+photo-redate.py --places FILE -> geotag-plan.json -> --apply (geotag-state.json);
+                   both re-upload through reupload(), into every album of the photo
 
 photo-compare.py -> reads the timeline itself (`photo timeline -d -j`, saved
                    to ~/drive-sync-logs/proton-photo-timeline.json, reused with

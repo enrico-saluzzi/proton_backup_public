@@ -3,7 +3,8 @@
 # Copyright (c) 2026 Enrico Saluzzi
 # SPDX-License-Identifier: MIT
 """
-photo-redate.py - Fix the date of scanned photos on Proton, using the albums.
+photo-redate.py - Fix the date of scanned photos on Proton, using the albums,
+or give photos a place, from a table of dates and places (--places).
 
 WHY
   Prints photographed or scanned years later have a capture date that is
@@ -34,18 +35,46 @@ TWO STEPS
        2. uploads the corrected copy (`photo upload -c rename`)
        3. reads the timeline again and finds each new uid by sha1, among the
           photos that weren't there before
-       4. adds the new photo back to its album
+       4. adds the new photo back to every album that held the old one
        5. moves the old version to Proton's trash
        6. restores the original file name on the new copy (--skip-rename
           to skip)
      The original is trashed ONLY after the new copy has been uploaded,
-     found and put back in its album; Proton's trash has no expiry. Every
+     found and put back in its albums; Proton's trash has no expiry. Every
      step is saved in reupload-state.json: an interruption neither loses
      work nor creates duplicates, just run --apply again.
 
   Needs a photo backup made with photo-backup.py --albums (timeline, album
   list and the uid -> file map), and exiftool for --apply
   (brew install exiftool).
+
+PLACES (--places FILE)
+  Photos from a camera without GPS, or from a phone with location turned
+  off, have no place, so apps with a map (e.g. a self-hosted gallery reading
+  the backup) can't show them. For a trip the places are easy to tell from
+  the dates. --places FILE plans that instead of dates, and --apply
+  --places FILE re-uploads the photos the same way, with the place written
+  by exiftool and the capture date untouched. The file, one per trip:
+
+      album 2019 - Japan
+      clock +7 DSC-RX100
+      # from (local date and time)   latitude   longitude   place
+      2019-04-02                     35.6762    139.6503    Tokyo
+      2019-04-08 14:00               35.0116    135.7681    Kyoto
+
+  album   the photos to work on: every photo of these albums (repeatable);
+          the exclusions don't apply
+  clock   hours to add to a camera's clock to get the local time, by the
+          EXIF Model: a camera left on the time of home. Without it, a
+          camera's clock is taken as local time.
+  rows    each place holds from its date (and time, 00:00 if none) until
+          the next row; photos taken before the first row get no place.
+          Latitude and longitude in decimal degrees, south and west negative.
+
+  Photos that already have a place are left alone, and videos are skipped
+  (see LIMITS). The plan reads the dates with exiftool, so it needs it too;
+  it's saved as geotag-plan.json, the progress of --apply in
+  geotag-state.json.
 
 LIMITS
   - Videos are skipped: Proton ignores the QuickTime date tags and places a
@@ -69,6 +98,8 @@ USAGE
   ./photo-redate.py --apply --limit 5                  # try a few
   ./photo-redate.py --apply
   ./photo-redate.py /path/to/backup/proton-photos --exclude-file excluded.txt
+  ./photo-redate.py --places japan.txt             # plan the places
+  ./photo-redate.py --places japan.txt --apply
 
   Afterwards, run photo-backup.py again to bring the backup in line.
 """
@@ -81,7 +112,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 
 import protonlib
 
@@ -90,7 +122,10 @@ INVENTORY = ".proton-photo-inventory.json"
 PHOTO_MAP = ".proton-photo-map.json"
 PLAN = "redate-plan.json"
 STATE = "reupload-state.json"
+PLACES_PLAN = "geotag-plan.json"
+PLACES_STATE = "geotag-state.json"
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".3gp")
+EXIF_BATCH = 200
 
 
 SCRIPT = "photo-redate"
@@ -117,6 +152,9 @@ def parse_args():
                    help="with --apply: seconds to wait before looking for the uploads "
                         "(default 20)")
     g.add_argument("--timeout", type=int, help="timeout per CLI call, in seconds (default 600)")
+    p.add_argument("--places", metavar="FILE",
+                   help="give photos a place from this table of dates and places, "
+                        "instead of fixing dates (see PLACES in the header)")
     p.add_argument("--max-print", type=int, default=40)
     p.add_argument("--apply", action="store_true",
                    help="apply the saved plan on Proton (re-upload, re-add, trash)")
@@ -131,6 +169,8 @@ def parse_args():
     p.add_argument("--cli", default=protonlib.DEFAULT_CLI)
     a = p.parse_args()
     a.config = os.path.expanduser(a.config)
+    if a.places:
+        a.places = os.path.expanduser(a.places)
     return a
 
 
@@ -192,16 +232,16 @@ def setup_questions(cur):
 
 
 
+def is_video(name):
+    return (name or "").lower().endswith(VIDEO_EXT)
+
+
 def load_json(a, name, required_by):
     path = os.path.join(a.dest, name)
     if not os.path.exists(path):
         sys.exit(f"ERROR: {name} is missing. Run {required_by} first.")
     with open(path, encoding="utf-8") as f:
         return json.load(f)
-
-
-def is_video(name):
-    return (name or "").lower().endswith(VIDEO_EXT)
 
 
 # --- 1. plan -----------------------------------------------------------------
@@ -288,47 +328,246 @@ def make_plan(a):
     return 0
 
 
-# --- 2. apply ----------------------------------------------------------------
+# --- 2. places ---------------------------------------------------------------
 
-def load_state(a):
-    p = os.path.join(a.dest, STATE)
-    if os.path.exists(p):
-        with open(p, encoding="utf-8") as f:
+ROW = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2}))?\s+(-?\d+(?:\.\d+)?)\s+"
+                 r"(-?\d+(?:\.\d+)?)\s+(\S.*)$")
+
+
+def read_places(path):
+    """(albums, clocks {model: hours}, rows [(start, lat, lon, place)] by start)."""
+    if not os.path.isfile(path):
+        sys.exit(f"ERROR: the places file {path} doesn't exist")
+    albums, clocks, rows = [], {}, []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            where = f"{path}, line {n}"
+            if line.startswith("album "):
+                albums.append(protonlib.nfc(line[len("album "):].strip()))
+                continue
+            if line.startswith("clock "):
+                parts = line.split(None, 2)
+                try:
+                    hours = float(parts[1])
+                except (IndexError, ValueError):
+                    hours = None
+                if hours is None or len(parts) < 3:
+                    sys.exit(f"ERROR: {where}: write 'clock <hours> <camera model>', "
+                             f"e.g. 'clock +7 DSC-RX100'")
+                clocks[parts[2].strip()] = hours
+                continue
+            m = ROW.match(line)
+            if not m:
+                sys.exit(f"ERROR: {where}: not a row 'YYYY-MM-DD [HH:MM] latitude "
+                         f"longitude place': {line}")
+            day, hm, lat, lon, place = m.groups()
+            try:
+                start = datetime.strptime(f"{day} {hm or '00:00'}", "%Y-%m-%d %H:%M")
+            except ValueError:
+                sys.exit(f"ERROR: {where}: not a valid date or time: {line}")
+            lat, lon = float(lat), float(lon)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                sys.exit(f"ERROR: {where}: latitude must be within -90..90 and "
+                         f"longitude within -180..180")
+            rows.append((start, lat, lon, place.strip()))
+    if not albums:
+        sys.exit(f"ERROR: {path} names no album: add a line 'album <name>'")
+    if not rows:
+        sys.exit(f"ERROR: {path} has no place rows")
+    starts = [r[0] for r in rows]
+    if len(set(starts)) != len(starts):
+        sys.exit(f"ERROR: {path}: two places start at the same date and time")
+    return albums, clocks, sorted(rows)
+
+
+def place_at(rows, when):
+    """The row in force at `when`, or None before the first one."""
+    found = None
+    for r in rows:
+        if r[0] <= when:
+            found = r
+        else:
+            break
+    return found
+
+
+def gps_tags(lat, lon):
+    return [f"-GPSLatitude={abs(lat)}", f"-GPSLatitudeRef={'N' if lat >= 0 else 'S'}",
+            f"-GPSLongitude={abs(lon)}", f"-GPSLongitudeRef={'E' if lon >= 0 else 'W'}"]
+
+
+def read_exif(a, files):
+    """{file: {"date", "model", "gps"}} read with exiftool, in batches."""
+    out = {}
+    for i in range(0, len(files), EXIF_BATCH):
+        batch = files[i:i + EXIF_BATCH]
+        try:
+            r = subprocess.run([a.exiftool, "-j", "-n", "-DateTimeOriginal", "-CreateDate",
+                                "-Model", "-GPSLatitude", "-GPSLongitude"] + batch,
+                               capture_output=True, text=True)
+        except FileNotFoundError:
+            sys.exit(f"ERROR: '{a.exiftool}' not found: brew install exiftool")
+        try:
+            items = json.loads(r.stdout or "[]")
+        except ValueError:
+            sys.exit(f"ERROR: exiftool gave no readable answer: {(r.stderr or '')[:200]}")
+        for x in items:
+            d = str(x.get("DateTimeOriginal") or x.get("CreateDate") or "")
+            try:
+                when = datetime.strptime(d[:19], "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                when = None
+            out[x.get("SourceFile")] = {
+                "date": when, "model": str(x.get("Model") or "").strip(),
+                "gps": x.get("GPSLatitude") not in (None, "")
+                and x.get("GPSLongitude") not in (None, "")}
+    return out
+
+
+def make_places_plan(a):
+    names, clocks, rows = read_places(a.places)
+    albums = load_json(a, ALBUM_MAP, "photo-backup.py --albums")
+    photo_map = load_json(a, PHOTO_MAP, "photo-backup.py")
+    inv_path = os.path.join(a.dest, INVENTORY)
+    inv = {}
+    if os.path.exists(inv_path):
+        with open(inv_path, encoding="utf-8") as f:
+            inv = {(x.get("uid") or x.get("nodeUid")): x for x in json.load(f)}
+
+    by_name = {}
+    for al in albums:
+        by_name.setdefault(protonlib.nfc(al["name"]), []).append(al)
+    uids, missing_albums = [], []
+    for n in names:
+        found = by_name.get(n, [])
+        if not found:
+            missing_albums.append(n)
+        for al in found:
+            uids += al.get("photos", [])
+    if missing_albums:
+        sys.exit("ERROR: no album named " + ", ".join(repr(n) for n in missing_albums)
+                 + f" in {ALBUM_MAP}")
+    uids = list(dict.fromkeys(uids))
+
+    skipped = Counter()
+    local = {}
+    for u in uids:
+        p = photo_map.get(u)
+        if not p or not os.path.exists(p):
+            skipped["no file in the backup"] += 1
+        else:
+            local[u] = p
+    exif = read_exif(a, sorted(set(local.values())))
+
+    plan, models = [], Counter()
+    for u, path in local.items():
+        file_name = ((inv.get(u) or {}).get("name") or {}).get("value") or os.path.basename(path)
+        x = exif.get(path) or {}
+        if is_video(file_name):
+            skipped["videos (see LIMITS)"] += 1
+            continue
+        if x.get("gps"):
+            skipped["already with a place"] += 1
+            continue
+        if not x.get("date"):
+            skipped["no capture date"] += 1
+            continue
+        shift = clocks.get(x["model"], 0)
+        models[(x["model"] or "?", shift)] += 1
+        when = x["date"] + timedelta(hours=shift)
+        r = place_at(rows, when)
+        if r is None:
+            skipped["taken before the first place"] += 1
+            continue
+        plan.append({"uid": u, "file_name": file_name, "local_file": path,
+                     "taken": x["date"].strftime("%Y-%m-%d %H:%M"),
+                     "local_time": when.strftime("%Y-%m-%d %H:%M"),
+                     "place": r[3], "from": r[0].strftime("%Y-%m-%d %H:%M"),
+                     "latitude": r[1], "longitude": r[2],
+                     "tags": gps_tags(r[1], r[2])})
+    plan.sort(key=lambda p: p["local_time"])
+
+    print("")
+    print(f"  Albums       : {', '.join(names)}")
+    print(f"  Photos       : {len(uids)}")
+    print(f"  To geotag    : {len(plan)}")
+    for k, n in sorted(skipped.items()):
+        print(f"  Skipped      : {n} {k}")
+    unknown = sorted(set(clocks) - {m for m, _ in models})
+    print("")
+    print("  CAMERAS (clock: hours added to get the local time)")
+    for (m, shift), n in sorted(models.items(), key=lambda t: -t[1]):
+        print(f"    {m:<28} {n:>5}   clock {shift:+g}h")
+    for m in unknown:
+        print(f"    WARNING: clock for {m!r}, but no photo is from that camera")
+
+    print("")
+    print(f"  {'LOCAL DAY':<12} {'PLACE':<28} PHOTOS  (local times)")
+    print("  " + "-" * 64)
+    days = defaultdict(list)
+    for p in plan:
+        days[(p["local_time"][:10], p["place"])].append(p["local_time"][11:])
+    for (day, place), times in sorted(days.items(), key=lambda t: (t[0][0], min(t[1]))):
+        print(f"  {day:<12} {place[:28]:<28} {len(times):>5}  ({min(times)}-{max(times)})")
+    print("")
+    print("  PLACES")
+    for start, lat, lon, place in rows:
+        n = sum(1 for p in plan if p["from"] == f"{start:%Y-%m-%d %H:%M}")
+        print(f"    from {start:%Y-%m-%d %H:%M}  {place:<24} {lat:>9.4f} {lon:>10.4f}  {n:>5}")
+
+    out = os.path.join(a.dest, PLACES_PLAN)
+    protonlib.write_json(out, plan, ensure_ascii=False, indent=1)
+    print("")
+    print(f"  Plan saved: {out}")
+    print("  NOTHING was changed. Review the plan, then run again with --apply.")
+    return 0
+
+
+# --- 3. apply ----------------------------------------------------------------
+
+def load_state(path):
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     return {}
 
 
-def save_state(a, st):
-    protonlib.write_json(os.path.join(a.dest, STATE), st, ensure_ascii=False, indent=1)
+def reupload(a, todo, albums, state_path):
+    """Replace photos on Proton with corrected copies of their backup files.
 
+    Proton has no command to edit the metadata of an uploaded photo, so for
+    every item of `todo` ({"uid", "file_name", "local_file", "tags"}):
+      0. the timeline is read BEFORE uploading, to recognize the new uploads
+         by difference (sha1 alone can't: photos may share the same content)
+      1. the local file is copied to a.work and `exiftool <tags>` fixes it
+      2. the copy is uploaded (`photo upload -c rename`)
+      3. the timeline is read again and each new uid found by sha1, among
+         the photos that weren't there before
+      4. the new photo goes back into EVERY album that held the old one
+         (`albums`, the .proton-albums.json list)
+      5. the old version is moved to Proton's trash
+      6. the new copy gets the original name back (unless a.skip_rename)
+    The old version is trashed ONLY once the new one is uploaded, found and
+    in its albums. Every step is saved in `state_path`, keyed by the old
+    uid: an interruption neither loses work nor creates duplicates, running
+    again resumes. Uses a.cli, a.timeout, a.wait, a.work, a.exiftool,
+    a.skip_rename. Returns (exit code, state).
+    """
+    st = load_state(state_path)
 
-def cli(a, cmd, timeout=None):
-    return protonlib.run_cli(a.cli, cmd, timeout or a.timeout)
+    def save():
+        protonlib.write_json(state_path, st, ensure_ascii=False, indent=1)
 
+    def cli(cmd):
+        return protonlib.run_cli(a.cli, cmd, a.timeout)
 
-def apply_plan(a):
-    plan = load_json(a, PLAN, "photo-redate.py (without --apply) to make the plan")
-    albums = load_json(a, ALBUM_MAP, "photo-backup.py --albums")
-    album_uid = {x["name"]: x["uid"] for x in albums}
-
-    videos = [p for p in plan if is_video(p.get("file_name"))]
-    if not a.include_video:
-        plan = [p for p in plan if not is_video(p.get("file_name"))]
-    st = load_state(a)
-    todo = [p for p in plan if st.get(p["uid"], {}).get("phase") != "done"]
-    if a.limit:
-        todo = todo[:a.limit]
-
-    print("")
-    print(f"  Plan        : {len(plan)} photos"
-          + (f" ({len(videos)} videos skipped)" if videos and not a.include_video else ""))
-    print(f"  Already done: {sum(1 for v in st.values() if v.get('phase') == 'done')}")
-    print(f"  To handle   : {len(todo)}")
-    print(f"  Work folder : {a.work}")
-    print("")
-    if not todo:
-        print("  Nothing to do.")
-        return 0
+    albums_of = {}
+    for al in albums:
+        for u in al.get("photos", []):
+            albums_of.setdefault(u, []).append(al)
     os.makedirs(a.work, exist_ok=True)
 
     # phase 0: the timeline BEFORE the uploads, to recognize new uids by difference
@@ -343,9 +582,17 @@ def apply_plan(a):
     print("")
     print("  PHASE 1-2: EXIF correction and upload")
     uploaded = []
+    # uploaded by an earlier run but not found yet: never uploaded again (that
+    # could make a duplicate), looked for again on the whole timeline
+    earlier = {p["uid"] for p in todo
+               if st.get(p["uid"], {}).get("phase") in ("uploaded", "not_found")}
     for i, p in enumerate(todo, 1):
         u = p["uid"]
         rec = st.setdefault(u, {})
+        if rec.get("phase") in ("found", "in_album"):
+            continue                       # uploaded and found by an earlier run
+        if rec.get("phase") == "not_found":
+            rec["phase"] = "uploaded"
         src = p.get("local_file")
         if not src or not os.path.exists(src):
             rec.update(phase="error", error="local file missing")
@@ -354,79 +601,83 @@ def apply_plan(a):
         try:
             if rec.get("phase") not in ("prepared", "uploaded"):
                 shutil.copy2(src, dst)
-                tags = ["-overwrite_original", f"-AllDates={p['exif']}"]
-                if is_video(p["file_name"]):
-                    tags += [f"-QuickTime:CreateDate={p['exif']}",
-                             f"-QuickTime:ModifyDate={p['exif']}"]
-                r = subprocess.run([a.exiftool] + tags + [dst], capture_output=True, text=True)
+                r = subprocess.run([a.exiftool, "-overwrite_original"] + p["tags"] + [dst],
+                                   capture_output=True, text=True)
                 if r.returncode != 0:
                     rec.update(phase="error", error=(r.stderr or "")[:200])
                     continue
                 rec.update(phase="prepared", file=dst, sha1=protonlib.sha1_of(dst))
-                save_state(a, st)
+                save()
             if rec.get("phase") == "prepared":
-                r = cli(a, ["photo", "upload", "-c", "rename", rec["file"]])
+                r = cli(["photo", "upload", "-c", "rename", rec["file"]])
                 output = ((r.stdout or "") + (r.stderr or "")).lower()
                 # the CLI exits 0 even when it uploads nothing
                 if "conflict" in output or "strategy" in output:
                     rec.update(phase="error", error="unresolved upload conflict")
-                    save_state(a, st)
+                    save()
                     continue
                 if r.returncode != 0:
                     rec.update(phase="error", error=(r.stderr or r.stdout or "")[:200])
-                    save_state(a, st)
+                    save()
                     continue
                 rec.update(phase="uploaded")
-                save_state(a, st)
+                save()
             uploaded.append(u)
         except Exception as e:
             rec.update(phase="error", error=str(e)[:200])
-            save_state(a, st)
+            save()
         protonlib.status(f"{i}/{len(todo)} prepared and uploaded", i, len(todo))
     protonlib.status_end()
-    errs = [u for u, v in st.items() if v.get("phase") == "error"]
+    errs = [p["uid"] for p in todo if st.get(p["uid"], {}).get("phase") == "error"]
     print(f"  Uploaded: {len(uploaded)}   errors: {len(errs)}")
-    if not uploaded:
+    pending = [p for p in todo if st.get(p["uid"], {}).get("phase") in ("found", "in_album")]
+    if not uploaded and not pending:
         print("  No upload succeeded: stopping.")
-        return 1
+        return 1, st
 
     # phase 3: find the new uids by sha1, among the photos that weren't there
-    print("")
-    if a.wait:
-        print(f"  waiting {a.wait}s for Proton to index the uploads...")
-        time.sleep(a.wait)
-    print("  PHASE 3: reading the timeline again to find the new photos")
-    r = protonlib.run_timeline(a.cli, expected=len(uids_before))
-    if r.returncode != 0:
-        print("  ERROR while re-reading: the photos are uploaded but not matched.")
-        print("  Run --apply again: it will resume from here.")
-        return 1
-    appeared = {}
-    for x in json.loads(r.stdout):
-        u2 = x.get("uid") or x.get("nodeUid")
-        if u2 in uids_before:
-            continue
-        h = ((x.get("activeRevision") or {}).get("claimedDigests") or {}).get("sha1")
-        if h:
-            appeared.setdefault(h, []).append(u2)
-    if not appeared:
-        print("  WARNING: no new photo on the timeline. The uploads didn't go")
-        print("  through, or Proton hasn't indexed them yet. Nothing was trashed.")
-        print("  Run --apply again with a larger --wait.")
-    found, assigned = 0, set()
-    for u in uploaded:
-        rec = st[u]
-        cand = [c for c in (appeared.get(rec.get("sha1")) or []) if c not in assigned]
-        if cand:
-            rec.update(new_uid=cand[0], phase="found")
-            assigned.add(cand[0])
-            found += 1
-        else:
-            rec.update(phase="not_found", error="no new uid with this content")
-    save_state(a, st)
-    print(f"  New photos found: {found}/{len(uploaded)}")
+    if uploaded:
+        print("")
+        if a.wait:
+            print(f"  waiting {a.wait}s for Proton to index the uploads...")
+            time.sleep(a.wait)
+        print("  PHASE 3: reading the timeline again to find the new photos")
+        r = protonlib.run_timeline(a.cli, expected=len(uids_before))
+        if r.returncode != 0:
+            print("  ERROR while re-reading: the photos are uploaded but not matched.")
+            print("  Run --apply again: it will resume from here.")
+            return 1, st
+        appeared, anywhere = {}, {}
+        old = {p["uid"] for p in todo}
+        for x in json.loads(r.stdout):
+            u2 = x.get("uid") or x.get("nodeUid")
+            h = ((x.get("activeRevision") or {}).get("claimedDigests") or {}).get("sha1")
+            if not h or u2 in old:
+                continue
+            anywhere.setdefault(h, []).append(u2)
+            if u2 not in uids_before:
+                appeared.setdefault(h, []).append(u2)
+        if not appeared:
+            print("  WARNING: no new photo on the timeline. The uploads didn't go")
+            print("  through, or Proton hasn't indexed them yet. Nothing was trashed.")
+            print("  Run --apply again with a larger --wait.")
+        found, assigned = 0, set()
+        for u in uploaded:
+            rec = st[u]
+            pool = anywhere if u in earlier else appeared
+            cand = [c for c in (pool.get(rec.get("sha1")) or []) if c not in assigned]
+            if cand:
+                rec.update(new_uid=cand[0], phase="found")
+                rec.pop("error", None)
+                assigned.add(cand[0])
+                found += 1
+            else:
+                rec.update(phase="not_found", error="no new uid with this content: "
+                       "run --apply again later")
+        save()
+        print(f"  New photos found: {found}/{len(uploaded)}")
 
-    # phase 4: back into the albums
+    # phase 4: back into every album that held the old version
     print("")
     print("  PHASE 4: adding the photos back to their albums")
     in_album = 0
@@ -434,17 +685,20 @@ def apply_plan(a):
         rec = st.get(p["uid"], {})
         if rec.get("phase") != "found":
             continue
-        auid = album_uid.get(p["album"])
-        if not auid:
-            rec["error"] = "album not found"
-            continue
-        r = cli(a, ["album", "add-photo", f"/albums/{auid}", f"/photos/{rec['new_uid']}"])
-        if r.returncode == 0:
+        done = rec.setdefault("albums_done", [])
+        for al in albums_of.get(p["uid"], []):
+            if al["uid"] in done:
+                continue
+            r = cli(["album", "add-photo", f"/albums/{al['uid']}", f"/photos/{rec['new_uid']}"])
+            if r.returncode == 0:
+                done.append(al["uid"])
+            else:
+                rec["error"] = f"{al['name']}: " + (r.stderr or r.stdout or "")[:180]
+        if all(al["uid"] in done for al in albums_of.get(p["uid"], [])):
             rec["phase"] = "in_album"
+            rec.pop("error", None)
             in_album += 1
-        else:
-            rec["error"] = (r.stderr or r.stdout or "")[:200]
-        save_state(a, st)
+        save()
     print(f"  Added back: {in_album}")
 
     # phase 5: trash the old versions
@@ -455,13 +709,13 @@ def apply_plan(a):
         rec = st.get(p["uid"], {})
         if rec.get("phase") != "in_album":
             continue
-        r = cli(a, ["filesystem", "trash", f"/photos/{p['uid']}"])
+        r = cli(["filesystem", "trash", f"/photos/{p['uid']}"])
         if r.returncode == 0:
             rec["phase"] = "done"
             trashed += 1
         else:
             rec["error"] = (r.stderr or r.stdout or "")[:200]
-        save_state(a, st)
+        save()
     print(f"  Trashed: {trashed}")
 
     # phase 6: with -c rename the new copy got an altered name, because the
@@ -476,13 +730,13 @@ def apply_plan(a):
             rec = st.get(p["uid"], {})
             if rec.get("phase") != "done" or rec.get("renamed") or not p.get("file_name"):
                 continue
-            r = cli(a, ["filesystem", "rename", f"/photos/{rec['new_uid']}", p["file_name"]])
+            r = cli(["filesystem", "rename", f"/photos/{rec['new_uid']}", p["file_name"]])
             if r.returncode == 0:
                 rec["renamed"] = True
                 renamed += 1
             else:
                 rec["rename_error"] = (r.stderr or r.stdout or "")[:150]
-            save_state(a, st)
+            save()
         print(f"  Renamed: {renamed}")
 
     print("")
@@ -498,9 +752,48 @@ def apply_plan(a):
             print(f"    {u[-12:]}  {v.get('phase')}  {v.get('error', '')[:70]}")
     print("")
     print("  The old versions are in Proton's trash, recoverable.")
-    print("  Now bring the backup in line:  ./photo-backup.py"
-          + (f" {a.dest} --albums" if a.profile is None else ""))
-    return 0
+    return 0, st
+
+
+def apply_plan(a):
+    """Apply the saved plan: the dates, or the places with --places."""
+    if a.places:
+        plan = load_json(a, PLACES_PLAN, "photo-redate.py --places FILE (without --apply) "
+                                         "to make the plan")
+        state_path = os.path.join(a.dest, PLACES_STATE)
+        videos = []
+    else:
+        plan = load_json(a, PLAN, "photo-redate.py (without --apply) to make the plan")
+        state_path = os.path.join(a.dest, STATE)
+        videos = [p for p in plan if is_video(p.get("file_name"))]
+        if not a.include_video:
+            plan = [p for p in plan if not is_video(p.get("file_name"))]
+        for p in plan:
+            p["tags"] = [f"-AllDates={p['exif']}"]
+            if is_video(p.get("file_name")):
+                p["tags"] += [f"-QuickTime:CreateDate={p['exif']}",
+                              f"-QuickTime:ModifyDate={p['exif']}"]
+    albums = load_json(a, ALBUM_MAP, "photo-backup.py --albums")
+    st = load_state(state_path)
+    todo = [p for p in plan if st.get(p["uid"], {}).get("phase") != "done"]
+    if a.limit:
+        todo = todo[:a.limit]
+
+    print("")
+    print(f"  Plan        : {len(plan)} photos"
+          + (f" ({len(videos)} videos skipped)" if videos and not a.include_video else ""))
+    print(f"  Already done: {sum(1 for p in plan if st.get(p['uid'], {}).get('phase') == 'done')}")
+    print(f"  To handle   : {len(todo)}")
+    print(f"  Work folder : {a.work}")
+    print("")
+    if not todo:
+        print("  Nothing to do.")
+        return 0
+    rc, _ = reupload(a, todo, albums, state_path)
+    if rc == 0:
+        print("  Now bring the backup in line:  ./photo-backup.py"
+              + (f" {a.dest} --albums" if a.profile is None else ""))
+    return rc
 
 
 def main():
@@ -509,7 +802,9 @@ def main():
         return protonlib.run_setup(a.config, SCRIPT, a.target, setup_questions)
     resolve_settings(a)
     print(f"  Backup : {a.dest}   ({a.where})")
-    return apply_plan(a) if a.apply else make_plan(a)
+    if a.apply:
+        return apply_plan(a)
+    return make_places_plan(a) if a.places else make_plan(a)
 
 
 if __name__ == "__main__":
