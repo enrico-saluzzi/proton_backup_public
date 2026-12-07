@@ -48,7 +48,7 @@ a ~36,000-photo library onto an external SSD.
 |---|---|
 | Python 3.9 or later (`python3 --version`; on macOS it comes with the Command Line Tools) | all scripts |
 | The Proton Drive CLI `proton-drive`, logged in | all scripts |
-| `exiftool` (`brew install exiftool`) | `photo-redate.py --apply`; optional for `photo-compare.py` |
+| `exiftool` (`brew install exiftool`) | `photo-redate.py --apply` and `--places`; optional for `photo-compare.py` |
 
 ---
 
@@ -80,7 +80,7 @@ Both read their choices from a **profile** in `config.ini`, like every other scr
 | [`photo-backup.py`](#monthly-backup-1) | backs up Photos, in year folders and albums |
 | [`photo-compare.py`](#migrating-from-another-cloud-eg-camera-uploads) | checks that a local photo folder (e.g. Camera Uploads) is all in Photos, and writes a script to upload what's missing |
 | [`photo-prune.py`](#pruning-photos) | trashes on Proton the photos you deleted from the backup while browsing it |
-| [`photo-redate.py`](#fixing-dates-of-scanned-photos), then `--apply` | fixes the date of scanned prints that sit in the wrong year |
+| [`photo-redate.py`](#fixing-dates-of-scanned-photos), then `--apply` | fixes the date of scanned prints that sit in the wrong year; with [`--places`](#giving-photos-a-place), gives photos without GPS a place |
 
 The photo scripts use profiles too, in the same file: `[photo-backup ssd]`
 (the backup folder, the albums) and `[photo-compare camera]` (the folder to
@@ -503,6 +503,41 @@ plan you reviewed, and is resumable.
   video lands at its upload date.
 - **Side effect**: editing an album moves it to the top of the album list on
   Proton, and the order can't be changed.
+- **Every album**: the corrected copy goes back into every album that held
+  the photo, and the old one is trashed only once it's in all of them.
+
+#### Giving photos a place
+
+Photos from a camera without GPS, or from a phone with location turned off,
+have no place, and apps with a map (e.g. a self-hosted gallery reading the
+backup) leave them out. For a trip the dates tell the places, so write them
+in a file, one per trip:
+
+```
+album 2019 - Japan
+clock +7 DSC-RX100
+# from (local date and time)   latitude   longitude   place
+2019-04-02                     35.6762    139.6503    Tokyo
+2019-04-08 14:00               35.0116    135.7681    Kyoto
+```
+
+- `album`: every photo of this album (the line can repeat).
+- `clock`: hours to add to a camera's clock to get the local time, by its
+  EXIF model, for a camera left on the time of home. The plan lists every
+  camera with its photo count, so a wrong clock shows up as photos at 3 a.m.
+- Each place holds from its date (and time) until the next row; south and
+  west are negative.
+
+```bash
+./photo-redate.py --places japan.txt                    # plan, day by day
+./photo-redate.py --places japan.txt --apply --limit 5  # try a few
+./photo-redate.py --places japan.txt --apply
+```
+
+The photos are re-uploaded as for the dates, with the place written by
+`exiftool` and the capture date untouched. Photos that already have a place
+are left alone, and videos are skipped. Then run the monthly photo backup
+again, so the backup gets the new copies.
 
 ---
 
@@ -517,6 +552,7 @@ plan you reviewed, and is resumable.
 | `.proton-albums.json` | `photo-backup.py --albums` | `photo-prune.py`, `photo-redate.py` |
 | `photos-deleted-locally.txt`, `unrecognized-photos.txt`, `photos-not-downloaded.txt` | `photo-backup.py` | you |
 | `redate-plan.json`, `reupload-state.json` | `photo-redate.py` | `photo-redate.py --apply` |
+| `geotag-plan.json`, `geotag-state.json` | `photo-redate.py --places` | `photo-redate.py --places --apply` |
 | `prune-state.json` | `photo-prune.py` | the same, to resume |
 | `~/drive-sync-logs/proton-photo-timeline.json` | `photo-compare.py` | `photo-compare.py --reuse-scan` |
 | `~/drive-sync-logs/.photo-timeline-count` (photos found by the last timeline read) | every photo script that reads the timeline | the next read, for its percentage |

@@ -99,6 +99,87 @@ FAKE_CLI = textwrap.dedent('''\
 ''')
 
 
+PHOTOS_CLI = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Fake proton-drive for the photo re-uploads. $FAKE_STATE is a JSON file:
+    {"photos": [{"uid": "u1", "name": "a.jpg", "sha1": "..."}],
+     "albums": {"A1": ["u1"]}, "trashed": [],
+     "hidden": [],               # uploaded but not on the timeline yet
+     "hide_uploads": false,      # true: new uploads go to "hidden"
+     "fail_upload": ["a.jpg"], "fail_add": ["A2"]}
+    Every call is appended as a JSON list to $FAKE_STATE.calls."""
+    import hashlib, json, os, sys
+    path = os.environ["FAKE_STATE"]
+    st = json.load(open(path, encoding="utf-8"))
+    args = sys.argv[1:]
+    with open(path + ".calls", "a", encoding="utf-8") as f:
+        f.write(json.dumps(args, ensure_ascii=False) + "\\n")
+
+    def save():
+        json.dump(st, open(path, "w", encoding="utf-8"))
+
+    def find(uid):
+        return next((x for x in st["photos"] if x["uid"] == uid), None)
+
+    if args[:1] == ["--help"]:
+        print("fake proton-drive"); sys.exit(0)
+    if args[:2] == ["photo", "timeline"]:
+        rows = [json.dumps({"uid": x["uid"], "name": {"ok": True, "value": x["name"]},
+                            "activeRevision": {"claimedDigests": {"sha1": x["sha1"]}}})
+                for x in st["photos"]]
+        print("[\\n" + ",\\n".join(rows) + "\\n]"); sys.exit(0)
+    if args[:2] == ["photo", "upload"]:
+        f = args[-1]
+        name = os.path.basename(f)
+        if name in st.get("fail_upload", []):
+            print("upload failed", file=sys.stderr); sys.exit(1)
+        h = hashlib.sha1(open(f, "rb").read()).hexdigest()
+        if any(x["name"] == name for x in st["photos"]):
+            stem, ext = os.path.splitext(name)
+            name = f"{stem} (1){ext}"
+        n = len(st["photos"]) + len(st.get("hidden", [])) + len(st.get("trashed", []))
+        new = {"uid": f"new{n}", "name": name, "sha1": h}
+        st.setdefault("hidden" if st.get("hide_uploads") else "photos", []).append(new)
+        save(); sys.exit(0)
+    if args[:2] == ["album", "add-photo"]:
+        a, u = args[2].rsplit("/", 1)[1], args[3].rsplit("/", 1)[1]
+        if a in st.get("fail_add", []):
+            print("add failed", file=sys.stderr); sys.exit(1)
+        st.setdefault("albums", {}).setdefault(a, []).append(u)
+        save(); sys.exit(0)
+    if args[:2] == ["filesystem", "trash"]:
+        x = find(args[2].rsplit("/", 1)[1])
+        st["photos"].remove(x)
+        st.setdefault("trashed", []).append(x)
+        save(); sys.exit(0)
+    if args[:2] == ["filesystem", "rename"]:
+        find(args[2].rsplit("/", 1)[1])["name"] = args[3]
+        save(); sys.exit(0)
+    print("unknown: " + " ".join(args), file=sys.stderr); sys.exit(2)
+''')
+
+FAKE_EXIFTOOL = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Fake exiftool. With -j it answers from $FAKE_EXIF, a JSON file
+    {"file name": {"DateTimeOriginal": "2014:07:01 10:00:00", "Model": "X"}};
+    otherwise it "writes" the tags by appending them to the file, so the
+    content (and its sha1) changes. Calls go to $FAKE_EXIF.calls."""
+    import json, os, sys
+    args = sys.argv[1:]
+    with open(os.environ["FAKE_EXIF"] + ".calls", "a", encoding="utf-8") as f:
+        f.write(json.dumps(args) + "\\n")
+    files = [a for a in args if not a.startswith("-")]
+    if "-j" in args:
+        exif = json.load(open(os.environ["FAKE_EXIF"], encoding="utf-8"))
+        print(json.dumps([dict(exif.get(os.path.basename(f), {}), SourceFile=f)
+                          for f in files]))
+        sys.exit(0)
+    for f in files:
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write("\\n" + " ".join(a for a in args if a.startswith("-")))
+    sys.exit(0)
+''')
+
 def read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -204,6 +285,32 @@ class ScriptTestCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         return cli
+
+    def photos_cli(self, state):
+        """Write the fake photo CLI (PHOTOS_CLI) with this initial state;
+        returns its path. Calls are logged to self.state + '.calls'."""
+        cli = self.write(os.path.join(self.tmp, "bin", "proton-drive-photos"), PHOTOS_CLI)
+        os.chmod(cli, 0o755)
+        self.state = os.path.join(self.tmp, "photos-state.json")
+        self.write(self.state, json.dumps(state))
+        env = mock.patch.dict(os.environ, {"FAKE_STATE": self.state})
+        env.start()
+        self.addCleanup(env.stop)
+        return cli
+
+    def fake_exiftool(self, exif):
+        """Write the fake exiftool answering `exif` ({file name: tags})."""
+        tool = self.write(os.path.join(self.tmp, "bin", "exiftool"), FAKE_EXIFTOOL)
+        os.chmod(tool, 0o755)
+        self.exif_file = self.write(os.path.join(self.tmp, "exif.json"), json.dumps(exif))
+        env = mock.patch.dict(os.environ, {"FAKE_EXIF": self.exif_file})
+        env.start()
+        self.addCleanup(env.stop)
+        return tool
+
+    def photos_state(self):
+        with open(self.state, encoding="utf-8") as f:
+            return json.load(f)
 
     def cli_calls(self, *prefix):
         try:
