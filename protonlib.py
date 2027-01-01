@@ -123,10 +123,23 @@ def bar(done, total, cap=100):
     return f"[{'.' * n}{' ' * (BAR_WIDTH - n)}] {pct:3d}%"
 
 
+def _columns():
+    """The terminal's width: stderr's, where the line is drawn, else the
+    usual fallbacks ($COLUMNS, stdout, 80)."""
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except (AttributeError, OSError, ValueError):
+        return shutil.get_terminal_size().columns
+
+
 def status(msg, done=0, total=0, cap=100):
     """Redraw the progress line: the bar first when `total` is known, then msg."""
     line = f"  {bar(done, total, cap)}  {msg}" if total else f"  {msg}"
     if sys.stderr.isatty():
+        # Never wider than the terminal: a line that wraps can't be redrawn,
+        # "\r" only goes back to the start of its last row, and every redraw
+        # leaves one more copy above.
+        line = line[:max(1, _columns() - 1)]
         if not _line["hidden"]:
             sys.stderr.write("\033[?25l")             # no cursor moving along the line
             _line["hidden"] = True

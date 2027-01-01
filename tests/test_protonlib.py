@@ -1082,6 +1082,19 @@ class ProgressLineTest(ScriptTestCase):
         self.assertIn("\r  [....................] 100%  short\033[K", err)
         self.assertTrue(err.endswith("\n\033[?25h"))             # shown again
 
+    def test_in_a_terminal_the_line_is_cut_to_its_width(self):
+        with mock.patch.dict(os.environ, {"COLUMNS": "30"}):
+            err = self.capture(FakeTty(), ("status", ("scanning Proton: 178 folders, "
+                                                      "2716 files", 1, 2), {}))
+        line = err.split("\r")[-1].replace("\033[K", "")
+        self.assertEqual(line, "  [..........          ]  50%")   # 29 columns
+        self.assertEqual(len(line), 29)
+
+    def test_outside_a_terminal_the_line_is_never_cut(self):
+        with mock.patch.dict(os.environ, {"COLUMNS": "30"}):
+            err = self.capture(io.StringIO(), ("status", ("x" * 100,), {}))
+        self.assertIn("x" * 100, err)
+
     def test_end_without_keeping_wipes_the_line(self):
         err = self.capture(io.StringIO(), ("status", ("abc",), {}),
                            ("status_end", (), {"keep": False}))
